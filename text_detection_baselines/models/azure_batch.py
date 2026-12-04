@@ -615,11 +615,16 @@ class AzureBatchDetector(TextDetector):
             # whether it finished or was abandoned.
             self._delete_inputs(client, run_prefix)
 
+        # Only this job's answers: :meth:`predict` merges the chunks, so a stray
+        # record under another chunk's filename would replace that answer's own
+        # verdict.
+        verdicts = {name: records[name] for name in submissions if name in records}
+
         # Only a complete set, so that a job some of whose verdicts went missing
         # is submitted again on the next run rather than failing from the cache.
-        if cache is not None and all(name in records for name in submissions):
-            cache.put(_SCORE_CACHE_NAMESPACE, cache_key, {name: records[name] for name in submissions})
-        return records
+        if cache is not None and len(verdicts) == len(submissions):
+            cache.put(_SCORE_CACHE_NAMESPACE, cache_key, verdicts)
+        return verdicts
 
     def _verdict_cache(self) -> ScoreCache | None:
         """Return :attr:`score_cache`, or None if the verdicts cannot be tied to one deployment."""

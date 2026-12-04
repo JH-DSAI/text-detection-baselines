@@ -443,6 +443,27 @@ def test_predict_chunks_large_batches_and_keeps_row_order():
     assert client.deleted == [submission["run_prefix"] for submission in client.submissions]
 
 
+def test_a_verdict_for_an_answer_outside_the_job_is_ignored():
+    class PerJobClient(FakeClient):
+        def download_results(self, job_name):
+            return self.records.pop(0)
+
+    client = PerJobClient(
+        [
+            {"000000.txt": _record("000000.txt", "No action", score=0.1, tau=0.0)},
+            # The second job also returns a verdict for the first job's answer.
+            {
+                "000000.txt": _record("000000.txt", "Flag for review", score=0.9, tau=0.0),
+                "000001.txt": _record("000001.txt", "No action", score=0.2, tau=0.0),
+            },
+        ],
+    )
+    output = _detector(client, max_batch_size=1).predict(_QUESTION, ["a", "b"])
+
+    np.testing.assert_allclose(output.scores, [0.1, 0.2])
+    np.testing.assert_array_equal(output.predictions, [0, 0])
+
+
 # ---------------------------------------------------------------------------
 # Job polling
 # ---------------------------------------------------------------------------
