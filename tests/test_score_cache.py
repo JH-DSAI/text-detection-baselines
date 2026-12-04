@@ -34,6 +34,7 @@ def test_a_lookup_misses_on_any_difference_in_key_or_namespace(tmp_path):
 
     assert cache.get("ns", dict(_KEY, revision="r2")) is None
     assert cache.get("ns", {name: value for name, value in _KEY.items() if name != "text"}) is None
+    assert cache.get("ns", dict(_KEY, additional_param="1")) is None
     assert cache.get("other", _KEY) is None
 
 

@@ -179,7 +179,8 @@ def test_prompting_model_applies_a_new_ood_margin_to_cached_scores(scored_texts,
     output = _cached_smollm2(tmp_path / "scores.sqlite3", ood_margin=0.4).predict(_QUESTION, _TEXTS)
 
     assert scored_texts == []
-    # Every fake score is 0.3 from 0.5, so inside the wider margin.
+    # Every fake score is 0.2 or 0.8, a difference of 0.3 from 0.5, so inside the latter margin
+    # supplied to the prompting model.
     assert output.ood_flags.all()
 
 

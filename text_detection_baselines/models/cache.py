@@ -1,8 +1,8 @@
 """On-disk cache of what the expensive detectors have scored.
 
-A detector whose scoring is slow or paid for -- a local LLM, a remote endpoint --
-stores each result here as soon as it has it, keyed by everything that determined
-it, and looks there before scoring anything. A rerun therefore skips whatever an
+A detector whose scoring is slow or costs money can store results here as it gets
+them, keyed by every input/parameter determining the results, and check for cached
+results before scoring in the future.  A rerun therefore skips whatever an
 earlier run scored, including a run that failed or was interrupted partway, which
 makes the cache the checkpoint too.
 

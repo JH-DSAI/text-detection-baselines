@@ -717,7 +717,6 @@ def main(
                     raise click.ClickException(f"Model '{model.model_name}' cannot run: {exc}") from exc
                 run_results.append((dataset.name, model.model_name, overall, per_cat))
     finally:
-        # Also when the run fails, so that what it did save is reported.
         if score_cache is not None:
             _close_score_cache(score_cache)
 

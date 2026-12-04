@@ -464,11 +464,11 @@ class AzureBatchDetector(TextDetector):
     given, so the composition of the batch is part of the input, not an
     implementation detail.
 
-    Each job's verdict records are kept in :attr:`score_cache`, when one is set,
-    as soon as the job finishes, keyed by the endpoint, its deployment and data
+    Each job's verdict records are stored in :attr:`score_cache`, when it is set.
+    Records are stored as soon as the job finishes, keyed by the endpoint, its deployment and data
     assets, the question, and the answers exactly as submitted. A rerun then
     submits only the jobs that have not finished before. The records are mapped
-    onto :class:`~.base.ModelOutput` afresh on every call. Nothing is cached
+    onto :class:`~.base.ModelOutput` fresh on every call. Nothing is cached
     unless :attr:`AzureBatchConfig.deployment_name` is set, because the
     endpoint's default deployment can change from one run to the next.
     """

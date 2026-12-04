@@ -100,7 +100,7 @@ scores to an on-disk cache as soon as it has them, and checks there before scori
 anything. A rerun only scores what no earlier run has, and a run that fails or is
 interrupted partway picks up where it stopped. `smollm2` caches each answer's
 probability. `azure-batch` caches each job's verdicts, so a rerun submits only the
-jobs that have not finished before. The stub models are cheap and cache nothing.
+jobs that have not finished before.
 
 Each entry is keyed by everything that determines it: the model and its version,
 the settings that change its output, and the input. For `smollm2` that is the
@@ -111,7 +111,7 @@ prediction, and OOD flag. A change to how those are derived, `--ood-margin`
 included, therefore still reads from the cache. Keys are stored only as hashes.
 
 The cache cannot detect a change behind a name it keys on, such as a deployment
-updated in place under the same name. After such a change, run with
+updated in place under the same name. If such a change occurs, run with
 `--cache refresh`, which rescores everything and overwrites what is cached.
 `--cache off` neither reads nor writes the cache.
 
@@ -140,13 +140,13 @@ set in the environment, not in `.env`, which is read only for `TDB_*` settings.
 
 Each question is its own batch job, and jobs run one after another, so start with
 a single question. The bundled `demo-one-question` dataset holds the 11 `demo`
-answers to one question, so this command evaluates them in one job (set
-`TDB_AZURE_BATCH_DEPLOYMENT_NAME` first, or nothing is
-[cached](#score-cache)):
+answers to one question, so this command evaluates them in one job:
 
 ```bash
 pixi run -e azure main --dataset demo-one-question --exclude-dataset demo --model azure-batch
 ```
+
+To [cache predictions](#score-cache), ensure `TDB_AZURE_BATCH_DEPLOYMENT_NAME` is set before running evaluation.
 
 #### `azure-batch` model details
 

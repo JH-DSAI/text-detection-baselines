@@ -610,12 +610,16 @@ def _no_action_records(n):
 
 def test_a_finished_job_is_read_from_the_cache_rather_than_resubmitted(tmp_path, caplog):
     caplog.set_level(logging.INFO)
+
+    # Run prediction with fake client, caching pre-specified verdicts for two questions
     records = {
         "000000.txt": _record("000000.txt", "No action", score=0.40, tau=0.70),
         "000001.txt": _record("000001.txt", "Flag for review", score=0.95, tau=0.70),
     }
     expected = _cached_detector(FakeClient(records), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a", "b"])
 
+    # Run prediction with new fake client with no pre-specified verdicts, so any retrieved
+    # verdicts will have come from the cache
     client = FakeClient({})
     output = _cached_detector(client, tmp_path / "scores.sqlite3").predict(_QUESTION, ["a", "b"])
 
@@ -653,7 +657,8 @@ def test_a_rerun_submits_only_the_chunks_that_did_not_finish(tmp_path):
 
 
 def test_an_incomplete_set_of_verdicts_is_not_cached(tmp_path):
-    # Cached, it would fail every rerun the same way rather than being retried.
+    # Ensure an incomplete verdict set is not cached so we don't get the same failure every time
+    # we evaluate.
     with pytest.raises(RuntimeError, match="no verdict for 1 of 2"):
         _cached_detector(FakeClient(_no_action_records(1)), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a", "b"])
 
@@ -664,8 +669,8 @@ def test_an_incomplete_set_of_verdicts_is_not_cached(tmp_path):
 
 
 def test_nothing_is_cached_without_a_pinned_deployment(tmp_path, caplog):
-    # The endpoint's default deployment can change between runs, and the cache
-    # could not tell the verdicts of one from the other's.
+    # When no deployment is specified, the cache should not be used, so as to prevent cache from
+    # an older deployment being used alongside submissions to a newer deployment.
     client = FakeClient(_no_action_records(1))
     detector = _cached_detector(client, tmp_path / "scores.sqlite3", deployment_name=None)
 
@@ -674,6 +679,7 @@ def test_nothing_is_cached_without_a_pinned_deployment(tmp_path, caplog):
 
     assert len(client.submissions) == 2
     assert not (tmp_path / "scores.sqlite3").exists()
+    # We only show one warning so as to not flood the output
     assert caplog.text.count("Not caching verdicts: TDB_AZURE_BATCH_DEPLOYMENT_NAME is unset") == 1
 
 
@@ -689,7 +695,7 @@ def test_nothing_is_cached_without_a_pinned_deployment(tmp_path, caplog):
     ],
     ids=["question", "answer", "deployment", "endpoint", "data-asset", "word-count"],
 )
-def test_a_job_that_differs_in_any_input_is_submitted_anew(tmp_path, question, answers, config_overrides):
+def test_a_job_that_differs_in_any_input_is_submitted_again(tmp_path, question, answers, config_overrides):
     _cached_detector(FakeClient(_no_action_records(1)), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
 
     client = FakeClient(_no_action_records(1))
