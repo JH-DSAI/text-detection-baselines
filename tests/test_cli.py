@@ -25,7 +25,7 @@ from text_detection_baselines.cli import (
 )
 from text_detection_baselines.datasets import DatasetSpec, register_file_dataset
 from text_detection_baselines.models import MODEL_REGISTRY, ModelOutput, TextDetector, register_model
-from text_detection_baselines.models.cache import resolve_score_cache_path
+from text_detection_baselines.models.cache import SCORE_CACHE_PATH_ENV_VAR, resolve_score_cache_path
 
 
 def test_resolve_selection_uses_defaults_when_not_all():
@@ -1004,8 +1004,8 @@ def probe_scored():
         MODEL_REGISTRY.pop("caching-probe", None)
 
 
-def _run_probe(runner, tiny_dataset, *args):
-    result = runner.invoke(
+def _invoke_probe(runner, tiny_dataset, *args):
+    return runner.invoke(
         main,
         [
             "--register-file-dataset",
@@ -1018,6 +1018,10 @@ def _run_probe(runner, tiny_dataset, *args):
             *args,
         ],
     )
+
+
+def _run_probe(runner, tiny_dataset, *args):
+    result = _invoke_probe(runner, tiny_dataset, *args)
     assert result.exit_code == 0, result.output
 
 
@@ -1048,3 +1052,19 @@ def test_cli_cache_off_neither_reads_nor_writes_the_cache(runner, tiny_dataset, 
 
     assert len(probe_scored) == 8
     assert not resolve_score_cache_path().exists()
+
+
+def test_cli_names_a_score_cache_it_cannot_open_and_how_to_avoid_it(
+    runner, tiny_dataset, clean_registry, probe_scored, monkeypatch, tmp_path
+):
+    not_a_directory = tmp_path / "not-a-directory"
+    not_a_directory.write_text("")
+    monkeypatch.setenv(SCORE_CACHE_PATH_ENV_VAR, str(not_a_directory / "scores.sqlite3"))
+
+    result = _invoke_probe(runner, tiny_dataset)
+
+    assert result.exit_code == 1
+    assert str(not_a_directory / "scores.sqlite3") in result.stderr
+    assert SCORE_CACHE_PATH_ENV_VAR in result.stderr
+    assert "--cache off" in result.stderr
+    assert probe_scored == []

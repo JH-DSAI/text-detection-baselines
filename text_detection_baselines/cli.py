@@ -43,6 +43,7 @@ from .evaluate import build_results_tree, evaluate_model_on_dataset
 from .models import (
     ModelUnavailableError,
     ScoreCache,
+    ScoreCacheError,
     TextDetector,
     build_model,
     get_default_model_names,
@@ -715,6 +716,11 @@ def main(
                 # For a registered detector that only finds out when it runs.
                 except ModelUnavailableError as exc:
                     raise click.ClickException(f"Model '{model.model_name}' cannot run: {exc}") from exc
+                # The cache file is opened on first use, so this is where an unusable one is reported.
+                except ScoreCacheError as exc:
+                    raise click.ClickException(
+                        f"{exc}. Set {SCORE_CACHE_PATH_ENV_VAR} to use another file, or run with --cache off."
+                    ) from exc
                 run_results.append((dataset.name, model.model_name, overall, per_cat))
     finally:
         if score_cache is not None:

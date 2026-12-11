@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import re
+import sqlite3
+from contextlib import closing
+
+import pytest
+
 from text_detection_baselines.models.cache import (
     SCORE_CACHE_FILENAME,
     SCORE_CACHE_PATH_ENV_VAR,
     ScoreCache,
+    ScoreCacheError,
     resolve_score_cache_path,
 )
 
@@ -62,6 +69,46 @@ def test_nothing_is_created_until_the_cache_is_used(tmp_path):
 
     cache.put("ns", _KEY, 1.0)
     assert path.is_file()
+
+
+def test_a_directory_that_cannot_be_created_is_reported_with_the_path(tmp_path):
+    not_a_directory = tmp_path / "not-a-directory"
+    not_a_directory.write_text("")
+    path = not_a_directory / "scores.sqlite3"
+
+    with pytest.raises(ScoreCacheError, match=f"Could not open the score cache at {re.escape(str(path))}"):
+        ScoreCache(path).get("ns", _KEY)
+
+
+def test_a_file_that_is_not_a_database_is_reported_with_the_path(tmp_path):
+    path = tmp_path / "scores.sqlite3"
+    path.write_text("not a database")
+
+    with pytest.raises(ScoreCacheError, match=f"Could not open the score cache at {re.escape(str(path))}"):
+        ScoreCache(path).put("ns", _KEY, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("use", "failure"),
+    [
+        (lambda cache: cache.get("ns", _KEY), "read"),
+        (lambda cache: cache.put("ns", _KEY, 2.0), "write to"),
+    ],
+    ids=["get", "put"],
+)
+def test_a_failure_after_opening_is_reported_with_the_path(tmp_path, use, failure):
+    path = tmp_path / "scores.sqlite3"
+    cache = ScoreCache(path)
+    cache.put("ns", _KEY, 1.0)
+    # Another process damages the file while this cache has it open.
+    with closing(sqlite3.connect(path, isolation_level=None)) as other:
+        other.execute("DROP TABLE entries")
+
+    try:
+        with pytest.raises(ScoreCacheError, match=f"Could not {failure} the score cache at {re.escape(str(path))}"):
+            use(cache)
+    finally:
+        cache.close()
 
 
 def test_the_file_holds_no_text_from_a_key(tmp_path):

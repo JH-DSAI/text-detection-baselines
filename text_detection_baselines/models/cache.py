@@ -11,8 +11,9 @@ records, rather than its :class:`~.base.ModelOutput`. The cheap steps that turn 
 one into the other, such as OOD flagging, run again on every read, so a change to
 them takes effect without discarding what is cached.
 
-The cache is a single SQLite file, so concurrent runs can share it, and each write
-is committed at once.
+The cache is a single SQLite file, and each write is committed at once. Concurrent
+runs can share it on a local disk. SQLite's file locking is unreliable on network
+file systems such as NFS, so runs sharing a file there risk corrupting it.
 """
 
 from __future__ import annotations
@@ -54,6 +55,10 @@ def resolve_score_cache_path() -> Path:
     return user_cache_dir() / SCORE_CACHE_FILENAME
 
 
+class ScoreCacheError(RuntimeError):
+    """Raised when the score cache file cannot be opened, read, or written."""
+
+
 def _digest(key: Mapping[str, Any]) -> str:
     """Hash *key* so that equal mappings, in any order, give the same digest."""
     canonical = json.dumps(key, sort_keys=True, separators=(",", ":"))
@@ -71,7 +76,8 @@ class ScoreCache:
     detectors store are.
 
     The file is created on the first read or write, not on construction, so a
-    run whose detectors cache nothing leaves nothing behind.
+    run whose detectors cache nothing leaves nothing behind. A failure to open,
+    read, or write it raises :class:`ScoreCacheError`, which names the file.
     """
 
     def __init__(self, path: Path, *, refresh: bool = False) -> None:
@@ -93,11 +99,19 @@ class ScoreCache:
 
     def _connect(self) -> sqlite3.Connection:
         if self._connection is None:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            # Autocommit, so that each entry is saved the moment it is written;
-            # the timeout lets concurrent runs wait out one another's writes.
-            connection = sqlite3.connect(self.path, timeout=30.0, isolation_level=None)
-            connection.execute(_SCHEMA)
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                # Autocommit, so that each entry is saved the moment it is written;
+                # the timeout lets concurrent runs wait out one another's writes.
+                connection = sqlite3.connect(self.path, timeout=30.0, isolation_level=None)
+                try:
+                    # A file that is not a database fails here, on the first statement.
+                    connection.execute(_SCHEMA)
+                except BaseException:
+                    connection.close()
+                    raise
+            except (OSError, sqlite3.Error) as exc:
+                raise ScoreCacheError(f"Could not open the score cache at {self.path}: {exc}") from exc
             self._connection = connection
         return self._connection
 
@@ -105,11 +119,14 @@ class ScoreCache:
         """Return the value stored under *key*, or None if there is none or the cache is refreshing."""
         if self.refresh:
             return None
-        row = (
-            self._connect()
-            .execute("SELECT value FROM entries WHERE namespace = ? AND key = ?", (namespace, _digest(key)))
-            .fetchone()
-        )
+        try:
+            row = (
+                self._connect()
+                .execute("SELECT value FROM entries WHERE namespace = ? AND key = ?", (namespace, _digest(key)))
+                .fetchone()
+            )
+        except sqlite3.Error as exc:
+            raise ScoreCacheError(f"Could not read the score cache at {self.path}: {exc}") from exc
         if row is None:
             return None
         self.hits += 1
@@ -117,10 +134,13 @@ class ScoreCache:
 
     def put(self, namespace: str, key: Mapping[str, Any], value: Any) -> None:
         """Store *value*, which must be JSON-serializable and not None, under *key*."""
-        self._connect().execute(
-            "INSERT OR REPLACE INTO entries (namespace, key, value, created_at) VALUES (?, ?, ?, ?)",
-            (namespace, _digest(key), json.dumps(value), datetime.now(timezone.utc).isoformat()),
-        )
+        try:
+            self._connect().execute(
+                "INSERT OR REPLACE INTO entries (namespace, key, value, created_at) VALUES (?, ?, ?, ?)",
+                (namespace, _digest(key), json.dumps(value), datetime.now(timezone.utc).isoformat()),
+            )
+        except sqlite3.Error as exc:
+            raise ScoreCacheError(f"Could not write to the score cache at {self.path}: {exc}") from exc
         self.writes += 1
 
     def close(self) -> None:

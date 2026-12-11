@@ -119,6 +119,10 @@ The cache is a single SQLite file, by default
 `${XDG_CACHE_HOME:-~/.cache}/text-detection-baselines/scores.sqlite3`. Set
 `TDB_SCORE_CACHE_PATH` to keep it elsewhere, and delete the file to empty the cache.
 At the end of a run, how many entries were read from it and written to it is logged.
+Concurrent runs can share the file on a local disk. SQLite's file locking is
+unreliable on network file systems such as NFS, where many clusters keep home
+directories, so before running concurrently there, point `TDB_SCORE_CACHE_PATH` at a
+local disk.
 
 ### The `azure-batch` model
 
