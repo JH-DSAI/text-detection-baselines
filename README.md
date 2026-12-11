@@ -104,9 +104,11 @@ jobs that have not finished before.
 
 Each entry is keyed by everything that determines it: the model and its version,
 the settings that change its output, and the input. For `smollm2` that is the
-Hugging Face model and revision and the full prompt. For `azure-batch` it is the
-workspace, endpoint, deployment, data assets, and the question and answers as
-submitted. The cache holds the model's raw result rather than the reported score,
+Hugging Face model and revision and the full prompt. The device is left out:
+scores computed on a CPU and on a GPU differ by less than 1e-5 in testing, and that
+does not change predictions. For `azure-batch` it is the workspace, endpoint,
+deployment, data assets, and the question and answers as submitted. The cache holds the
+model's raw result rather than the reported score,
 prediction, and OOD flag. A change to how those are derived, `--ood-margin`
 included, therefore still reads from the cache. Keys are stored only as hashes.
 

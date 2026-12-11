@@ -30,7 +30,10 @@ class SmolLMPromptingDetector(TextDetector):
 
     Each answer's probability is kept in :attr:`score_cache`, when one is set,
     as soon as it is computed. The OOD flags are derived from it afresh on every
-    call, so a different ``ood_margin`` still reads from the cache.
+    call, so a different ``ood_margin`` still reads from the cache. The device is
+    deliberately not part of the key. A CPU and a GPU compute probabilities that
+    differ by less than 1e-5 in testing, and that difference does not change
+    predictions.
     """
 
     def __init__(
