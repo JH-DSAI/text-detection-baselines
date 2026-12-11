@@ -164,9 +164,9 @@ over. A process killed before it can clean up leaves them under
 blobs under that prefix after a few days is a sensible backstop.
 
 Each job's verdicts are saved to the [score cache](#score-cache) as soon as the
-job finishes, provided every submission has one. Rerunning an evaluation that failed
-at its tenth question therefore resubmits from the tenth question on. Caching
-requires `TDB_AZURE_BATCH_DEPLOYMENT_NAME` to be set. The endpoint's default
+job finishes, provided every submission has a usable one. Rerunning an evaluation
+that failed at its tenth question therefore resubmits from the tenth question on.
+Caching requires `TDB_AZURE_BATCH_DEPLOYMENT_NAME` to be set. The endpoint's default
 deployment can change between runs, and verdicts cached under one deployment would
 be reported as the other's. With the variable unset, every run submits every job,
 and a warning says so.

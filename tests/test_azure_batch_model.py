@@ -689,6 +689,30 @@ def test_an_incomplete_set_of_verdicts_is_not_cached(tmp_path):
     assert len(rerun.submissions) == 1
 
 
+def test_a_complete_set_with_an_unusable_verdict_is_not_cached(tmp_path):
+    # Every submission has a verdict, but one cannot be mapped to a score, so caching the set
+    # would make every later run fail from the cache.
+    unusable = {"000000.txt": _record("000000.txt", "No action", score=None, tau=None)}
+    with pytest.raises(RuntimeError, match="no score or tau"):
+        _cached_detector(FakeClient(unusable), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
+
+    rerun = FakeClient(_no_action_records(1))
+    _cached_detector(rerun, tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
+
+    assert len(rerun.submissions) == 1
+
+
+def test_an_inconclusive_verdict_without_a_margin_is_cached(tmp_path):
+    record = _record("000000.txt", "Inconclusive", score=None, tau=None)
+    _cached_detector(FakeClient({"000000.txt": record}), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
+
+    rerun = FakeClient({})
+    output = _cached_detector(rerun, tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
+
+    assert rerun.submissions == []
+    np.testing.assert_array_equal(output.ood_flags, [True])
+
+
 def test_nothing_is_cached_without_a_pinned_deployment(tmp_path, caplog):
     # When no deployment is specified, the cache should not be used, so as to prevent cache from
     # an older deployment being used alongside submissions to a newer deployment.

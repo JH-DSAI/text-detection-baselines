@@ -442,6 +442,20 @@ def _some(names: list[str], limit: int = 5) -> str:
     return f"{shown} (and {len(names) - limit} more)" if len(names) > limit else shown
 
 
+def _is_ood(record: dict[str, Any]) -> bool:
+    """Whether a verdict record marks its submission out of distribution."""
+    return record.get("decision") == INCONCLUSIVE_DECISION or record.get("inconclusive_reason") is not None
+
+
+def _is_usable(record: dict[str, Any]) -> bool:
+    """Whether a verdict record can be mapped onto :class:`~.base.ModelOutput`.
+
+    A submission flagged OOD may lack a ``score`` and ``tau``, since its margin
+    is skipped by the ranking metrics. Any other submission must have both.
+    """
+    return _is_ood(record) or (record.get("score") is not None and record.get("tau") is not None)
+
+
 def _missing_azure_sdks() -> list[str]:
     """Name the SDK modules that cannot be imported, without importing them."""
     missing = []
@@ -620,9 +634,10 @@ class AzureBatchDetector(TextDetector):
         # verdict.
         verdicts = {name: records[name] for name in submissions if name in records}
 
-        # Only a complete set, so that a job some of whose verdicts went missing
-        # is submitted again on the next run rather than failing from the cache.
-        if cache is not None and len(verdicts) == len(submissions):
+        # Only a complete set that :meth:`_to_output` can map, so that a job some
+        # of whose verdicts went missing or are unusable is submitted again on the
+        # next run rather than failing from the cache.
+        if cache is not None and len(verdicts) == len(submissions) and all(map(_is_usable, verdicts.values())):
             cache.put(_SCORE_CACHE_NAMESPACE, cache_key, verdicts)
         return verdicts
 
@@ -788,18 +803,18 @@ class AzureBatchDetector(TextDetector):
             # for a record that predates it.
             flagged = record.get("is_flagged")
             predictions[index] = int(bool(flagged) if flagged is not None else decision == FLAG_DECISION)
-            ood_flags[index] = decision == INCONCLUSIVE_DECISION or record.get("inconclusive_reason") is not None
+            ood_flags[index] = _is_ood(record)
+            if not _is_usable(record):
+                unscored.append(key)
+                continue
 
             score = record.get("score")
             tau = record.get("tau")
-            if score is None or tau is None:
-                # Left out by the pipeline for a submission it declined to score,
-                # whose 0.0 margin the ranking metrics skip because the row is
-                # flagged OOD. Any other submission must have both.
-                if not ood_flags[index]:
-                    unscored.append(key)
-                continue
-            scores[index] = float(score) - float(tau)
+            # Otherwise left out by the pipeline for a submission it declined to
+            # score. That row is flagged OOD, so the ranking metrics skip its 0.0
+            # margin.
+            if score is not None and tau is not None:
+                scores[index] = float(score) - float(tau)
 
         if missing:
             raise RuntimeError(
