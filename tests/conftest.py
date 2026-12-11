@@ -9,14 +9,15 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from text_detection_baselines.datasets import DATASET_REGISTRY
 from text_detection_baselines.models.azure_batch import AzureBatchConfig
-from text_detection_baselines.models.cache import SCORE_CACHE_PATH_ENV_VAR
+from text_detection_baselines.models.cache import SCORE_CACHE_PATH_ENV_VAR, ScoreCache
 from text_detection_baselines.settings import ENV_PREFIX, Settings
 
 #: Every settings model, all of which read ``TDB_*`` variables and ``.env``.
@@ -46,6 +47,27 @@ def clean_registry():
     finally:
         DATASET_REGISTRY.clear()
         DATASET_REGISTRY.update(snapshot)
+
+
+@pytest.fixture
+def make_score_cache() -> Iterator[Callable[..., ScoreCache]]:
+    """Return a function that builds a :class:`ScoreCache`, closing each one it built at teardown.
+
+    A CLI run closes its cache when it ends. This fixture facilitates using caches in tests and
+    ensuring they are closed at the end. A test that instead used a cache directly and left it
+    open would lead to the cache being closed by the garbage collector and a warning for the
+    unclosed database.
+    """
+    caches: list[ScoreCache] = []
+
+    def make(path: Path, *, refresh: bool = False) -> ScoreCache:
+        cache = ScoreCache(path, refresh=refresh)
+        caches.append(cache)
+        return cache
+
+    yield make
+    for cache in caches:
+        cache.close()
 
 
 @pytest.fixture(autouse=True)

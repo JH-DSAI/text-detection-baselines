@@ -31,7 +31,6 @@ from text_detection_baselines.models.azure_batch import (
     TransientEndpointError,
     parse_analysis_reports,
 )
-from text_detection_baselines.models.cache import ScoreCache
 
 _ENV = {
     "TDB_AZURE_BATCH_STORAGE_ACCOUNT_URL": "https://example.blob.core.windows.net",
@@ -618,18 +617,23 @@ def test_failed_delete_is_logged_and_does_not_fail_the_run(caplog):
 # ---------------------------------------------------------------------------
 
 
-def _cached_detector(client, cache_path, deployment_name="deployment-1", **config_overrides):
-    """A detector with a pinned deployment, reading a fresh handle on *cache_path* as a separate run would."""
-    detector = _detector(client, deployment_name=deployment_name, **config_overrides)
-    detector.score_cache = ScoreCache(cache_path)
-    return detector
+@pytest.fixture
+def cached_detector(make_score_cache):
+    """Build detectors with a pinned deployment, each reading a fresh handle on a cache file as a separate run would."""
+
+    def build(client, cache_path, deployment_name="deployment-1", **config_overrides):
+        detector = _detector(client, deployment_name=deployment_name, **config_overrides)
+        detector.score_cache = make_score_cache(cache_path)
+        return detector
+
+    return build
 
 
 def _no_action_records(n):
     return {f"{i:06d}.txt": _record(f"{i:06d}.txt", "No action", score=i / 10, tau=0.0) for i in range(n)}
 
 
-def test_a_finished_job_is_read_from_the_cache_rather_than_resubmitted(tmp_path, caplog):
+def test_a_finished_job_is_read_from_the_cache_rather_than_resubmitted(cached_detector, tmp_path, caplog):
     caplog.set_level(logging.INFO)
 
     # Run prediction with fake client, caching pre-specified verdicts for two questions
@@ -637,12 +641,12 @@ def test_a_finished_job_is_read_from_the_cache_rather_than_resubmitted(tmp_path,
         "000000.txt": _record("000000.txt", "No action", score=0.40, tau=0.70),
         "000001.txt": _record("000001.txt", "Flag for review", score=0.95, tau=0.70),
     }
-    expected = _cached_detector(FakeClient(records), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a", "b"])
+    expected = cached_detector(FakeClient(records), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a", "b"])
 
     # Run prediction with new fake client with no pre-specified verdicts, so any retrieved
     # verdicts will have come from the cache
     client = FakeClient({})
-    output = _cached_detector(client, tmp_path / "scores.sqlite3").predict(_QUESTION, ["a", "b"])
+    output = cached_detector(client, tmp_path / "scores.sqlite3").predict(_QUESTION, ["a", "b"])
 
     assert client.submissions == []
     np.testing.assert_array_equal(output.scores, expected.scores)
@@ -650,74 +654,74 @@ def test_a_finished_job_is_read_from_the_cache_rather_than_resubmitted(tmp_path,
     assert "Read the verdicts for 2 answer(s) from the score cache" in caplog.text
 
 
-def test_a_rerun_submits_only_the_questions_that_did_not_finish(tmp_path):
+def test_a_rerun_submits_only_the_questions_that_did_not_finish(cached_detector, tmp_path):
     questions = np.array(["First question?", "First question?", "Second question?"])
     answers = ["a", "b", "c"]
     # The first question's job completes, and the second's fails.
     failing = FakeClient(_no_action_records(2), statuses=["Completed", "Failed"])
     with pytest.raises(RuntimeError, match="ended in state 'Failed'"):
-        predict_by_question(_cached_detector(failing, tmp_path / "scores.sqlite3"), questions, answers)
+        predict_by_question(cached_detector(failing, tmp_path / "scores.sqlite3"), questions, answers)
 
     rerun = FakeClient(_no_action_records(2))
-    output = predict_by_question(_cached_detector(rerun, tmp_path / "scores.sqlite3"), questions, answers)
+    output = predict_by_question(cached_detector(rerun, tmp_path / "scores.sqlite3"), questions, answers)
 
     assert [submission["question"] for submission in rerun.submissions] == ["Second question?"]
     np.testing.assert_allclose(output.scores, [0.0, 0.1, 0.0])
 
 
-def test_a_rerun_submits_only_the_chunks_that_did_not_finish(tmp_path):
+def test_a_rerun_submits_only_the_chunks_that_did_not_finish(cached_detector, tmp_path):
     failing = FakeClient(_no_action_records(4), statuses=["Completed", "Failed"])
     with pytest.raises(RuntimeError, match="ended in state 'Failed'"):
-        _cached_detector(failing, tmp_path / "scores.sqlite3", max_batch_size=2).predict(_QUESTION, list("abcd"))
+        cached_detector(failing, tmp_path / "scores.sqlite3", max_batch_size=2).predict(_QUESTION, list("abcd"))
 
     rerun = FakeClient(_no_action_records(4))
-    output = _cached_detector(rerun, tmp_path / "scores.sqlite3", max_batch_size=2).predict(_QUESTION, list("abcd"))
+    output = cached_detector(rerun, tmp_path / "scores.sqlite3", max_batch_size=2).predict(_QUESTION, list("abcd"))
 
     assert [list(submission["answers"]) for submission in rerun.submissions] == [["000002.txt", "000003.txt"]]
     np.testing.assert_allclose(output.scores, [0.0, 0.1, 0.2, 0.3])
 
 
-def test_an_incomplete_set_of_verdicts_is_not_cached(tmp_path):
+def test_an_incomplete_set_of_verdicts_is_not_cached(cached_detector, tmp_path):
     # Ensure an incomplete verdict set is not cached so we don't get the same failure every time
     # we evaluate.
     with pytest.raises(RuntimeError, match="no verdict for 1 of 2"):
-        _cached_detector(FakeClient(_no_action_records(1)), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a", "b"])
+        cached_detector(FakeClient(_no_action_records(1)), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a", "b"])
 
     rerun = FakeClient(_no_action_records(2))
-    _cached_detector(rerun, tmp_path / "scores.sqlite3").predict(_QUESTION, ["a", "b"])
+    cached_detector(rerun, tmp_path / "scores.sqlite3").predict(_QUESTION, ["a", "b"])
 
     assert len(rerun.submissions) == 1
 
 
-def test_a_complete_set_with_an_unusable_verdict_is_not_cached(tmp_path):
+def test_a_complete_set_with_an_unusable_verdict_is_not_cached(cached_detector, tmp_path):
     # Every submission has a verdict, but one cannot be mapped to a score, so caching the set
     # would make every later run fail from the cache.
     unusable = {"000000.txt": _record("000000.txt", "No action", score=None, tau=None)}
     with pytest.raises(RuntimeError, match="no score or tau"):
-        _cached_detector(FakeClient(unusable), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
+        cached_detector(FakeClient(unusable), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
 
     rerun = FakeClient(_no_action_records(1))
-    _cached_detector(rerun, tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
+    cached_detector(rerun, tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
 
     assert len(rerun.submissions) == 1
 
 
-def test_an_inconclusive_verdict_without_a_margin_is_cached(tmp_path):
+def test_an_inconclusive_verdict_without_a_margin_is_cached(cached_detector, tmp_path):
     record = _record("000000.txt", "Inconclusive", score=None, tau=None)
-    _cached_detector(FakeClient({"000000.txt": record}), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
+    cached_detector(FakeClient({"000000.txt": record}), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
 
     rerun = FakeClient({})
-    output = _cached_detector(rerun, tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
+    output = cached_detector(rerun, tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
 
     assert rerun.submissions == []
     np.testing.assert_array_equal(output.ood_flags, [True])
 
 
-def test_nothing_is_cached_without_a_pinned_deployment(tmp_path, caplog):
+def test_nothing_is_cached_without_a_pinned_deployment(cached_detector, tmp_path, caplog):
     # When no deployment is specified, the cache should not be used, so as to prevent cache from
     # an older deployment being used alongside submissions to a newer deployment.
     client = FakeClient(_no_action_records(1))
-    detector = _cached_detector(client, tmp_path / "scores.sqlite3", deployment_name=None)
+    detector = cached_detector(client, tmp_path / "scores.sqlite3", deployment_name=None)
 
     detector.predict(_QUESTION, ["a"])
     detector.predict(_QUESTION, ["a"])
@@ -740,11 +744,13 @@ def test_nothing_is_cached_without_a_pinned_deployment(tmp_path, caplog):
     ],
     ids=["question", "answer", "deployment", "endpoint", "data-asset", "word-count"],
 )
-def test_a_job_that_differs_in_any_input_is_submitted_again(tmp_path, question, answers, config_overrides):
-    _cached_detector(FakeClient(_no_action_records(1)), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
+def test_a_job_that_differs_in_any_input_is_submitted_again(
+    cached_detector, tmp_path, question, answers, config_overrides
+):
+    cached_detector(FakeClient(_no_action_records(1)), tmp_path / "scores.sqlite3").predict(_QUESTION, ["a"])
 
     client = FakeClient(_no_action_records(1))
-    _cached_detector(client, tmp_path / "scores.sqlite3", **config_overrides).predict(question, answers)
+    cached_detector(client, tmp_path / "scores.sqlite3", **config_overrides).predict(question, answers)
 
     assert len(client.submissions) == 1
 
