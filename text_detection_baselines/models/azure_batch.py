@@ -6,6 +6,10 @@ answers to blob storage, invokes the batch endpoint, polls until the job
 finishes, and downloads the per-submission verdicts. A call therefore takes
 minutes, not milliseconds, and needs Azure credentials.
 
+Uploads are named for their content and kept, so a job sent the same inputs as
+an earlier one points the endpoint at the very same blobs, and Azure ML can
+reuse the output of pipeline steps it has already run on them.
+
 The wire contract is the one the HopDetect backend consumes (dsai_detection
 at ``1c87c29``, ``SubmissionResult`` schema 1.2):
 
@@ -31,10 +35,10 @@ Mapping onto :class:`~.base.ModelOutput`:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
-import uuid
 from enum import Enum
 from importlib.util import find_spec
 from pathlib import Path
@@ -68,6 +72,10 @@ _RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 
 #: Name of the batch job output holding the per-submission reports.
 ANALYSIS_REPORTS_OUTPUT = "analysis_reports"
+
+#: Where a job's inputs are uploaded, relative to its content-addressed folder.
+_ASSIGNMENT_FILE = "assignment.json"
+_SUBMISSIONS_DIR = "submissions"
 
 #: The SDK modules :class:`AzureMLBatchClient` imports, from the ``azure`` extra.
 _AZURE_SDK_MODULES = ("azure.ai.ml", "azure.identity", "azure.storage.blob")
@@ -123,7 +131,8 @@ class AzureBatchConfig(BaseSettings):
     # Fallback word count for the assignment JSON.
     assignment_default_word_count: PositiveInt = 300
     # Blob prefix this package writes under, kept separate from the
-    # application's ``class-<id>/assignment-<id>`` tree.
+    # application's ``class-<id>/assignment-<id>`` tree. Each job's inputs go in
+    # ``inputs/<content hash>/`` under it, and are kept there for reuse.
     blob_prefix: str = "text-detection-baselines"
     # How often a submitted job is polled, and how long to wait for it before
     # cancelling it.
@@ -175,11 +184,14 @@ class BatchEndpointClient(Protocol):
     credentials or network access.
     """
 
-    def submit(self, *, run_prefix: str, question: str, word_count: int, answers: dict[str, str]) -> str:
-        """Upload one assignment's answers and invoke the endpoint.
+    def submit(self, *, question: str, word_count: int, answers: dict[str, str]) -> str:
+        """Upload one assignment's answers, unless already uploaded, and invoke the endpoint.
+
+        Identical inputs must reach the endpoint at identical locations, which
+        are never rewritten: Azure ML reuses a pipeline step's earlier output
+        only when every input to the step is unchanged.
 
         Args:
-            run_prefix:  Blob path prefix unique to this invocation.
             question:    The assignment prompt.
             word_count:  Expected answer length, for the assignment JSON.
             answers:     Submission filename to answer text.
@@ -205,10 +217,6 @@ class BatchEndpointClient(Protocol):
 
     def download_results(self, job_name: str) -> dict[str, dict[str, Any]]:
         """Return the finished job's verdict records, keyed by submission id."""
-        ...
-
-    def delete_inputs(self, run_prefix: str) -> None:
-        """Delete whatever :meth:`submit` uploaded under *run_prefix*, if anything."""
         ...
 
 
@@ -265,43 +273,60 @@ class AzureMLBatchClient:
 
     # -- BatchEndpointClient ------------------------------------------------
 
-    def submit(self, *, run_prefix: str, question: str, word_count: int, answers: dict[str, str]) -> str:
-        """Upload the assignment and its answers, then invoke the endpoint."""
+    def submit(self, *, question: str, word_count: int, answers: dict[str, str]) -> str:
+        """Upload the assignment and its answers, unless already uploaded, then invoke the endpoint.
+
+        They go in a folder named for a hash of everything in it, so the same
+        inputs always land at the same paths, and a path never holds anything
+        else. That is also what lets concurrent runs share a folder.
+        """
         from azure.ai.ml import Input
 
-        container = self._blob().get_container_client(self.config.storage_container)
-
-        submissions_prefix = f"{run_prefix}/submissions"
-        for filename, text in answers.items():
-            container.upload_blob(
-                name=f"{submissions_prefix}/{filename}",
-                data=text.encode("utf-8"),
-                overwrite=True,
-            )
-
-        assignment_path = f"{run_prefix}/assignment.json"
-        assignment = {
-            "essay_question": question,
-            "word_count": word_count,
-            "class_context_block": "",
-        }
-        container.upload_blob(
-            name=assignment_path,
-            data=json.dumps(assignment).encode("utf-8"),
-            overwrite=True,
-        )
+        files = _job_input_files(question=question, word_count=word_count, answers=answers)
+        inputs_prefix = f"{self.config.blob_prefix}/inputs/{_content_digest(files)}"
+        self._upload_missing(inputs_prefix, files)
 
         job = self._ml().batch_endpoints.invoke(
             endpoint_name=self.config.endpoint_name,
             deployment_name=self.config.deployment_name,
             inputs={
-                "student_assignments_dir": Input(type="uri_folder", path=self._input_uri(submissions_prefix)),
-                "assignment_json_file": Input(type="uri_file", path=self._input_uri(assignment_path)),
+                "student_assignments_dir": Input(
+                    type="uri_folder", path=self._input_uri(f"{inputs_prefix}/{_SUBMISSIONS_DIR}")
+                ),
+                "assignment_json_file": Input(
+                    type="uri_file", path=self._input_uri(f"{inputs_prefix}/{_ASSIGNMENT_FILE}")
+                ),
                 "pipeline_config_file": Input(type="uri_file", path=self.config.pipeline_config_asset),
                 "detection_pool": Input(type="uri_folder", path=self.config.detection_pool_asset),
             },
         )
         return str(job.name)
+
+    def _upload_missing(self, inputs_prefix: str, files: dict[str, bytes]) -> None:
+        """Upload whichever of *files* are not yet under *inputs_prefix*.
+
+        A blob already there is never rewritten. Its content cannot differ, as
+        the prefix is named for it, and leaving it alone also leaves its
+        properties, such as the time it was last modified, as the jobs that
+        read it before saw them.
+        """
+        from azure.core.exceptions import ResourceExistsError
+
+        container = self._blob().get_container_client(self.config.storage_container)
+        existing = {blob.name for blob in container.list_blobs(name_starts_with=f"{inputs_prefix}/")}
+        missing = [path for path in files if f"{inputs_prefix}/{path}" not in existing]
+
+        for path in missing:
+            try:
+                container.upload_blob(name=f"{inputs_prefix}/{path}", data=files[path], overwrite=False)
+            except ResourceExistsError:
+                # Uploaded by a concurrent run since the listing, with the same content.
+                pass
+
+        if missing:
+            LOGGER.info("Uploaded %d of %d input file(s) to %s", len(missing), len(files), inputs_prefix)
+        else:
+            LOGGER.info("All %d input file(s) were already uploaded to %s", len(files), inputs_prefix)
 
     def job_status(self, job_name: str) -> str:
         """Return the raw Azure ML job status string."""
@@ -368,17 +393,28 @@ class AzureMLBatchClient:
 
         return parse_analysis_reports(output_dir)
 
-    def delete_inputs(self, run_prefix: str) -> None:
-        """Delete every blob under the run's prefix, one request each.
 
-        Listed rather than taken from what :meth:`submit` meant to upload, so a
-        submission that failed partway is cleaned up too.
-        """
-        container = self._blob().get_container_client(self.config.storage_container)
-        # Batch delete isn't supported on all storage accounts, according to
-        # Claude, so we delete one-by-one
-        for blob in container.list_blobs(name_starts_with=f"{run_prefix}/"):
-            container.delete_blob(blob.name)
+def _job_input_files(*, question: str, word_count: int, answers: dict[str, str]) -> dict[str, bytes]:
+    """Lay out one job's inputs as file contents, keyed by their paths in its upload folder."""
+    assignment = {
+        "essay_question": question,
+        "word_count": word_count,
+        "class_context_block": "",
+    }
+    files = {f"{_SUBMISSIONS_DIR}/{filename}": text.encode("utf-8") for filename, text in answers.items()}
+    files[_ASSIGNMENT_FILE] = json.dumps(assignment).encode("utf-8")
+    return files
+
+
+def _content_digest(files: dict[str, bytes]) -> str:
+    """Hash every file's path and content, in no particular order, into one hex digest.
+
+    Taken over the exact bytes uploaded, rather than the question and answers
+    they are made from, so a change to how they are laid out can never leave
+    a new job reading files an older version of this package wrote.
+    """
+    manifest = {path: hashlib.sha256(data).hexdigest() for path, data in files.items()}
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def parse_analysis_reports(output_dir: Path) -> dict[str, dict[str, Any]]:
@@ -454,6 +490,11 @@ class AzureBatchDetector(TextDetector):
     assignment question and calibrates thresholds across the answers it is
     given, so the composition of the batch is part of the input, not an
     implementation detail.
+
+    That also bounds what can be reused. Azure ML reuses a pipeline step's output
+    only when every input to it is unchanged, so only a job sent the same
+    question and the same answers, in the same order and chunked the same way,
+    can skip the steps an earlier job ran.
     """
 
     requires_question = True
@@ -565,29 +606,18 @@ class AzureBatchDetector(TextDetector):
         self, client: BatchEndpointClient, question: str, answers: list[str], first_index: int
     ) -> dict[str, dict[str, Any]]:
         """Run one endpoint invocation and return its verdict records."""
-        # Globally unique per invocation: concurrent evaluation runs share the
-        # container, and a reused prefix would have one run's job read another
-        # run's submissions folder.
-        run_prefix = f"{self.config.blob_prefix}/{uuid.uuid4()}"
-
         submissions = {self._submission_filename(first_index + offset): text for offset, text in enumerate(answers)}
 
         LOGGER.info("Submitting %d answer(s) to endpoint %s", len(submissions), self.config.endpoint_name)
-        try:
-            job_name = client.submit(
-                run_prefix=run_prefix,
-                question=question,
-                word_count=self.config.assignment_default_word_count,
-                answers=submissions,
-            )
-            LOGGER.info("Batch job %s submitted; polling every %.0fs", job_name, self.config.poll_interval_seconds)
+        job_name = client.submit(
+            question=question,
+            word_count=self.config.assignment_default_word_count,
+            answers=submissions,
+        )
+        LOGGER.info("Batch job %s submitted; polling every %.0fs", job_name, self.config.poll_interval_seconds)
 
-            self._wait_for_job(client, job_name)
-            return client.download_results(job_name)
-        finally:
-            # The answers are dataset text, which should not outlive the job,
-            # whether it finished or was abandoned.
-            self._delete_inputs(client, run_prefix)
+        self._wait_for_job(client, job_name)
+        return client.download_results(job_name)
 
     @staticmethod
     def _submission_filename(index: int) -> str:
@@ -673,20 +703,6 @@ class AzureBatchDetector(TextDetector):
             client.cancel(job_name)
         except Exception as exc:
             LOGGER.warning("Could not cancel batch job %s, which may still be running: %s", job_name, exc)
-
-    @staticmethod
-    def _delete_inputs(client: BatchEndpointClient, run_prefix: str) -> None:
-        """Delete a job's uploaded inputs, best effort.
-
-        As with :meth:`_cancel_job`, a failure is logged, naming what was left
-        behind, rather than raised over the run's own result or error.
-        """
-        try:
-            client.delete_inputs(run_prefix)
-        except Exception as exc:
-            LOGGER.warning(
-                "Could not delete uploaded inputs under %s, which remain in blob storage: %s", run_prefix, exc
-            )
 
     def _to_output(self, records: dict[str, dict[str, Any]], n_answers: int) -> ModelOutput:
         """Map verdict records back onto dataset-order arrays.

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 from enum import Enum
 from pathlib import Path
@@ -58,30 +59,22 @@ def _record(submission_id, decision, *, score=0.9, tau=0.7, is_flagged=None, inc
 
 
 class FakeClient:
-    """Records what was submitted, cancelled, and deleted, and replays canned statuses and verdicts.
+    """Records what was submitted and cancelled, and replays canned statuses and verdicts.
 
     A status that is an exception is raised rather than returned. The last status
-    repeats for as long as the job is polled. A *submit_error* is raised after the
-    submission is recorded, as if the upload had failed partway.
+    repeats for as long as the job is polled.
     """
 
-    def __init__(self, records, statuses=("Completed",), cancel_error=None, submit_error=None, delete_error=None):
+    def __init__(self, records, statuses=("Completed",), cancel_error=None):
         self.records = records
         self.statuses = list(statuses)
         self.cancel_error = cancel_error
-        self.submit_error = submit_error
-        self.delete_error = delete_error
         self.submissions = []
         self.status_calls = 0
         self.cancelled = []
-        self.deleted = []
 
-    def submit(self, *, run_prefix, question, word_count, answers):
-        self.submissions.append(
-            {"run_prefix": run_prefix, "question": question, "word_count": word_count, "answers": answers},
-        )
-        if self.submit_error is not None:
-            raise self.submit_error
+    def submit(self, *, question, word_count, answers):
+        self.submissions.append({"question": question, "word_count": word_count, "answers": answers})
         return f"job-{len(self.submissions)}"
 
     def job_status(self, job_name):
@@ -98,11 +91,6 @@ class FakeClient:
 
     def download_results(self, job_name):
         return self.records
-
-    def delete_inputs(self, run_prefix):
-        self.deleted.append(run_prefix)
-        if self.delete_error is not None:
-            raise self.delete_error
 
 
 def _config(**overrides):
@@ -438,7 +426,6 @@ def test_predict_chunks_large_batches_and_keeps_row_order():
     # Filenames stay globally indexed across chunks, so chunk two is 2 and 3.
     assert list(client.submissions[1]["answers"]) == ["000002.txt", "000003.txt"]
     np.testing.assert_allclose(output.scores, [0.0, 0.1, 0.2, 0.3, 0.4])
-    assert client.deleted == [submission["run_prefix"] for submission in client.submissions]
 
 
 # ---------------------------------------------------------------------------
@@ -554,129 +541,8 @@ def test_failed_cancel_is_logged_and_keeps_the_original_error(caplog):
 
 
 # ---------------------------------------------------------------------------
-# Uploaded input cleanup
-# ---------------------------------------------------------------------------
-
-
-def test_inputs_are_deleted_once_the_results_are_in():
-    client = FakeClient({"000000.txt": _record("000000.txt", "No action")})
-    _detector(client).predict(_QUESTION, ["a"])
-    assert client.deleted == [client.submissions[0]["run_prefix"]]
-
-
-@pytest.mark.parametrize(
-    "client_kwargs",
-    [
-        {"statuses": ["Failed"]},
-        {"statuses": [KeyboardInterrupt()]},
-        {"submit_error": ConnectionError("upload failed partway")},
-    ],
-    ids=["failed-job", "interrupted", "failed-submit"],
-)
-def test_inputs_are_deleted_when_the_job_is_abandoned(client_kwargs):
-    client = FakeClient({}, **client_kwargs)
-    with pytest.raises((RuntimeError, KeyboardInterrupt, ConnectionError)):
-        _detector(client).predict(_QUESTION, ["a"])
-    assert client.deleted == [client.submissions[0]["run_prefix"]]
-
-
-def test_failed_delete_is_logged_and_does_not_fail_the_run(caplog):
-    client = FakeClient({"000000.txt": _record("000000.txt", "No action")}, delete_error=RuntimeError("forbidden"))
-
-    output = _detector(client).predict(_QUESTION, ["a"])
-
-    assert output.predictions.tolist() == [0]
-    # Named in the log so the inputs can be deleted by hand.
-    assert f"Could not delete uploaded inputs under {client.submissions[0]['run_prefix']}" in caplog.text
-
-
-# ---------------------------------------------------------------------------
 # Endpoint request
 # ---------------------------------------------------------------------------
-
-
-def _submit(monkeypatch, config):
-    """Run :meth:`AzureMLBatchClient.submit` against stub SDK handles.
-
-    Returns:
-        The job name, the uploaded blobs as path to bytes, and the keyword
-        arguments the endpoint was invoked with.
-    """
-    # The azure extra is not installed in the dev environment. ``Input`` is a
-    # plain record here, so the test sees exactly what each input was given.
-    azure_ml = ModuleType("azure.ai.ml")
-    azure_ml.Input = SimpleNamespace
-    monkeypatch.setitem(sys.modules, "azure.ai.ml", azure_ml)
-
-    container = MagicMock()
-    blob_service = MagicMock()
-    blob_service.get_container_client.return_value = container
-    ml_client = MagicMock()
-    ml_client.batch_endpoints.invoke.return_value = SimpleNamespace(name="job-1")
-
-    client = AzureMLBatchClient(config)
-    monkeypatch.setattr(client, "_blob", lambda: blob_service)
-    monkeypatch.setattr(client, "_ml", lambda: ml_client)
-
-    job_name = client.submit(
-        run_prefix="run-1",
-        question=_QUESTION,
-        word_count=300,
-        answers={"000000.txt": "first answer", "000001.txt": "second answer"},
-    )
-
-    uploads = {call.kwargs["name"]: call.kwargs["data"] for call in container.upload_blob.call_args_list}
-    return job_name, uploads, ml_client.batch_endpoints.invoke.call_args.kwargs
-
-
-def test_submit_uploads_the_assignment_json_and_answers(monkeypatch):
-    _, uploads, _ = _submit(monkeypatch, _config())
-
-    assert json.loads(uploads.pop("run-1/assignment.json")) == {
-        "essay_question": _QUESTION,
-        "word_count": 300,
-        "class_context_block": "",
-    }
-    assert uploads == {
-        "run-1/submissions/000000.txt": b"first answer",
-        "run-1/submissions/000001.txt": b"second answer",
-    }
-
-
-def test_submit_invokes_the_endpoint_with_every_required_input(monkeypatch):
-    # Non-default endpoint and asset versions, so they are seen to come from
-    # the config. The data assets are pinned on every invoke because AzureML
-    # disallows defaults on pipeline data inputs.
-    config = _config(
-        endpoint_name="custom-endpoint",
-        pipeline_config_asset="azureml:pipeline_config_yaml:9",
-        detection_pool_asset="azureml:detection_pool:2",
-    )
-
-    job_name, _, invocation = _submit(monkeypatch, config)
-
-    assert job_name == "job-1"
-    # The two run inputs point at the paths the answers and assignment were
-    # uploaded to, through the datastore the workspace can authenticate to.
-    datastore = "azureml://datastores/workspaceblobstore/paths"
-    assert invocation == {
-        "endpoint_name": "custom-endpoint",
-        # Unset, so the SDK sends no deployment header and the endpoint routes
-        # to its default deployment.
-        "deployment_name": None,
-        "inputs": {
-            "student_assignments_dir": SimpleNamespace(type="uri_folder", path=f"{datastore}/run-1/submissions"),
-            "assignment_json_file": SimpleNamespace(type="uri_file", path=f"{datastore}/run-1/assignment.json"),
-            "pipeline_config_file": SimpleNamespace(type="uri_file", path="azureml:pipeline_config_yaml:9"),
-            "detection_pool": SimpleNamespace(type="uri_folder", path="azureml:detection_pool:2"),
-        },
-    }
-
-
-def test_submit_invokes_the_configured_deployment(monkeypatch):
-    _, _, invocation = _submit(monkeypatch, _config(deployment_name="pipeline-v2"))
-
-    assert invocation["deployment_name"] == "pipeline-v2"
 
 
 def _stub_azure_core_exceptions(monkeypatch):
@@ -691,8 +557,192 @@ def _stub_azure_core_exceptions(monkeypatch):
     module.ServiceRequestError = type("ServiceRequestError", (Exception,), {})
     module.ServiceResponseError = type("ServiceResponseError", (Exception,), {})
     module.HttpResponseError = HttpResponseError
+    module.ResourceExistsError = type("ResourceExistsError", (HttpResponseError,), {})
     monkeypatch.setitem(sys.modules, "azure.core.exceptions", module)
     return module
+
+
+_ANSWERS = {"000000.txt": "first answer", "000001.txt": "second answer"}
+
+_INPUTS_FOLDER = r"text-detection-baselines/inputs/[0-9a-f]{64}"
+
+
+def _submit(monkeypatch, config, *, question=_QUESTION, word_count=300, answers=_ANSWERS, existing=(), conflicts=()):
+    """Run :meth:`AzureMLBatchClient.submit` against stub SDK handles.
+
+    *existing* and *conflicts* are paths relative to the folder the inputs are
+    uploaded to, such as ``assignment.json``, so a test can name them without
+    knowing the content hash in the folder's name.
+
+    Args:
+        existing:  Files the folder already holds when it is listed.
+        conflicts: Files some other writer uploads after the listing but before
+            this upload, which is therefore refused as already existing.
+
+    Returns:
+        A namespace of the job name, the uploads attempted as blob name to bytes,
+        the keyword arguments of every upload attempted, the blob names whose
+        upload was refused, the keyword arguments the endpoint was invoked with,
+        and the folder the inputs were uploaded to.
+    """
+    # The azure extra is not installed in the dev environment. ``Input`` is a
+    # plain record here, so the test sees exactly what each input was given.
+    azure_ml = ModuleType("azure.ai.ml")
+    azure_ml.Input = SimpleNamespace
+    monkeypatch.setitem(sys.modules, "azure.ai.ml", azure_ml)
+    exceptions = _stub_azure_core_exceptions(monkeypatch)
+
+    refused = []
+
+    def upload_blob(*, name, data, overwrite):
+        if any(name.endswith(f"/{path}") for path in conflicts):
+            refused.append(name)
+            raise exceptions.ResourceExistsError("The specified blob already exists.", status_code=409)
+
+    container = MagicMock()
+    # Listed under the folder's own prefix, which ends in a slash.
+    container.list_blobs.side_effect = lambda name_starts_with: [
+        SimpleNamespace(name=f"{name_starts_with}{path}") for path in existing
+    ]
+    container.upload_blob.side_effect = upload_blob
+    blob_service = MagicMock()
+    blob_service.get_container_client.return_value = container
+    ml_client = MagicMock()
+    ml_client.batch_endpoints.invoke.return_value = SimpleNamespace(name="job-1")
+
+    client = AzureMLBatchClient(config)
+    monkeypatch.setattr(client, "_blob", lambda: blob_service)
+    monkeypatch.setattr(client, "_ml", lambda: ml_client)
+
+    job_name = client.submit(question=question, word_count=word_count, answers=answers)
+
+    upload_calls = [call.kwargs for call in container.upload_blob.call_args_list]
+    invocation = ml_client.batch_endpoints.invoke.call_args.kwargs
+    assignment_uri = invocation["inputs"]["assignment_json_file"].path
+    return SimpleNamespace(
+        job_name=job_name,
+        uploads={call["name"]: call["data"] for call in upload_calls},
+        upload_calls=upload_calls,
+        refused=refused,
+        invocation=invocation,
+        folder=assignment_uri.split("/paths/", 1)[1].rsplit("/", 1)[0],
+    )
+
+
+def test_submit_uploads_the_assignment_json_and_answers_into_one_folder(monkeypatch):
+    submitted = _submit(monkeypatch, _config())
+
+    assert re.fullmatch(_INPUTS_FOLDER, submitted.folder)
+    uploads = {name.removeprefix(f"{submitted.folder}/"): data for name, data in submitted.uploads.items()}
+    assert json.loads(uploads.pop("assignment.json")) == {
+        "essay_question": _QUESTION,
+        "word_count": 300,
+        "class_context_block": "",
+    }
+    assert uploads == {
+        "submissions/000000.txt": b"first answer",
+        "submissions/000001.txt": b"second answer",
+    }
+
+
+def test_submit_invokes_the_endpoint_with_every_required_input(monkeypatch):
+    # Non-default endpoint and asset versions, so they are seen to come from
+    # the config. The data assets are pinned on every invoke because AzureML
+    # disallows defaults on pipeline data inputs.
+    config = _config(
+        endpoint_name="custom-endpoint",
+        pipeline_config_asset="azureml:pipeline_config_yaml:9",
+        detection_pool_asset="azureml:detection_pool:2",
+    )
+
+    submitted = _submit(monkeypatch, config)
+
+    assert submitted.job_name == "job-1"
+    # The two run inputs point at the paths the answers and assignment were
+    # uploaded to, through the datastore the workspace can authenticate to.
+    uploaded_to = f"azureml://datastores/workspaceblobstore/paths/{submitted.folder}"
+    assert submitted.invocation == {
+        "endpoint_name": "custom-endpoint",
+        # Unset, so the SDK sends no deployment header and the endpoint routes
+        # to its default deployment.
+        "deployment_name": None,
+        "inputs": {
+            "student_assignments_dir": SimpleNamespace(type="uri_folder", path=f"{uploaded_to}/submissions"),
+            "assignment_json_file": SimpleNamespace(type="uri_file", path=f"{uploaded_to}/assignment.json"),
+            "pipeline_config_file": SimpleNamespace(type="uri_file", path="azureml:pipeline_config_yaml:9"),
+            "detection_pool": SimpleNamespace(type="uri_folder", path="azureml:detection_pool:2"),
+        },
+    }
+
+
+def test_submit_invokes_the_configured_deployment(monkeypatch):
+    submitted = _submit(monkeypatch, _config(deployment_name="pipeline-v2"))
+
+    assert submitted.invocation["deployment_name"] == "pipeline-v2"
+
+
+def test_submit_sends_the_same_inputs_to_the_same_folder(monkeypatch):
+    # The folder is what the endpoint sees, so it must not depend on anything
+    # but the inputs, such as the run or the order the answers are listed in.
+    first = _submit(monkeypatch, _config())
+    second = _submit(monkeypatch, _config(), answers=dict(reversed(_ANSWERS.items())))
+
+    assert second.folder == first.folder
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"question": "Is it better to be a generalist or a specialist?"},
+        {"word_count": 500},
+        {"answers": {**_ANSWERS, "000001.txt": "second answer, revised"}},
+        # The same texts in the other order are different submissions.
+        {"answers": {"000000.txt": "second answer", "000001.txt": "first answer"}},
+        {"answers": {"000000.txt": "first answer"}},
+    ],
+    ids=["question", "word-count", "answer-text", "answer-order", "answer-dropped"],
+)
+def test_submit_sends_different_inputs_to_a_different_folder(monkeypatch, change):
+    # A folder always holds the same content, so a job can never be pointed at
+    # files that differ from what it was sent.
+    assert _submit(monkeypatch, _config(), **change).folder != _submit(monkeypatch, _config()).folder
+
+
+def test_submit_uploads_only_what_is_not_there_yet_and_never_overwrites(monkeypatch):
+    # As a run interrupted partway through uploading would have left it.
+    submitted = _submit(monkeypatch, _config(), existing=["submissions/000000.txt", "assignment.json"])
+
+    assert list(submitted.uploads) == [f"{submitted.folder}/submissions/000001.txt"]
+    assert all(call["overwrite"] is False for call in submitted.upload_calls)
+
+
+def test_submit_uploads_nothing_when_every_input_is_there(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    existing = ["assignment.json", *(f"submissions/{name}" for name in _ANSWERS)]
+
+    submitted = _submit(monkeypatch, _config(), existing=existing)
+
+    assert submitted.uploads == {}
+    assert submitted.invocation["inputs"]["student_assignments_dir"].path.endswith(f"{submitted.folder}/submissions")
+    assert f"All 3 input file(s) were already uploaded to {submitted.folder}" in caplog.text
+
+
+def test_submit_accepts_a_file_a_concurrent_run_uploaded_first(monkeypatch):
+    # Another run uploads the assignment after this one lists the folder, so this
+    # run's own upload of it is refused. Both runs upload the same content, so
+    # whichever lands first will do.
+    submitted = _submit(monkeypatch, _config(), conflicts={"assignment.json"})
+
+    assignment = f"{submitted.folder}/assignment.json"
+    assert submitted.refused == [assignment]
+    # The other files are still uploaded, and the job is still sent, reading the
+    # assignment the other run uploaded.
+    assert sorted(submitted.uploads) == [
+        assignment,
+        f"{submitted.folder}/submissions/000000.txt",
+        f"{submitted.folder}/submissions/000001.txt",
+    ]
+    assert submitted.invocation["inputs"]["assignment_json_file"].path.endswith(assignment)
 
 
 @pytest.mark.parametrize(
@@ -747,25 +797,6 @@ def test_cancel_requests_cancellation_of_the_named_job(monkeypatch):
     client.cancel("job-1")
 
     ml_client.jobs.begin_cancel.assert_called_once_with("job-1")
-
-
-def test_delete_inputs_deletes_every_blob_under_the_run_prefix(monkeypatch):
-    container = MagicMock()
-    container.list_blobs.return_value = [
-        SimpleNamespace(name="run-1/assignment.json"),
-        SimpleNamespace(name="run-1/submissions/000000.txt"),
-    ]
-    blob_service = MagicMock()
-    blob_service.get_container_client.return_value = container
-    client = AzureMLBatchClient(_config())
-    monkeypatch.setattr(client, "_blob", lambda: blob_service)
-
-    client.delete_inputs("run-1")
-
-    # The trailing slash keeps the prefix from also matching a longer one.
-    container.list_blobs.assert_called_once_with(name_starts_with="run-1/")
-    deleted = [call.args[0] for call in container.delete_blob.call_args_list]
-    assert deleted == ["run-1/assignment.json", "run-1/submissions/000000.txt"]
 
 
 def test_sdk_clients_share_one_credential_with_the_full_default_chain(monkeypatch):
