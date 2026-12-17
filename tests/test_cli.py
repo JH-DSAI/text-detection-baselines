@@ -24,7 +24,13 @@ from text_detection_baselines.cli import (
     render_console_tables,
 )
 from text_detection_baselines.datasets import DatasetSpec, register_file_dataset
-from text_detection_baselines.models import MODEL_REGISTRY, ModelOutput, TextDetector, register_model
+from text_detection_baselines.models import (
+    MODEL_REGISTRY,
+    ModelOutput,
+    ModelUnavailableError,
+    TextDetector,
+    register_model,
+)
 from text_detection_baselines.models.cache import SCORE_CACHE_PATH_ENV_VAR, resolve_score_cache_path
 
 
@@ -1004,7 +1010,8 @@ def probe_scored():
         MODEL_REGISTRY.pop("caching-probe", None)
 
 
-def _invoke_probe(runner, tiny_dataset, *args):
+def _invoke_probe(runner, tiny_dataset, model, *args):
+    """Run the CLI on the tiny dataset with *model*, a registered probe, as the only model."""
     return runner.invoke(
         main,
         [
@@ -1013,42 +1020,42 @@ def _invoke_probe(runner, tiny_dataset, *args):
             "--exclude-dataset",
             "demo",
             "--model",
-            "caching-probe",
+            model,
             *[arg for name in ("dummy-norm", "dummy-raw", "length") for arg in ("--exclude-model", name)],
             *args,
         ],
     )
 
 
-def _run_probe(runner, tiny_dataset, *args):
-    result = _invoke_probe(runner, tiny_dataset, *args)
+def _run_probe(runner, tiny_dataset, model, *args):
+    result = _invoke_probe(runner, tiny_dataset, model, *args)
     assert result.exit_code == 0, result.output
 
 
 def test_cli_reuses_cached_scores_on_a_later_run(runner, tiny_dataset, clean_registry, probe_scored, caplog):
     caplog.set_level(logging.INFO)
-    _run_probe(runner, tiny_dataset)
+    _run_probe(runner, tiny_dataset, "caching-probe")
     probe_scored.clear()
     caplog.clear()
 
-    _run_probe(runner, tiny_dataset)
+    _run_probe(runner, tiny_dataset, "caching-probe")
 
     assert probe_scored == []
     assert f"Score cache {resolve_score_cache_path()}: read 4 entries, wrote 0" in caplog.text
 
 
 def test_cli_cache_refresh_rescores_everything(runner, tiny_dataset, clean_registry, probe_scored):
-    _run_probe(runner, tiny_dataset)
+    _run_probe(runner, tiny_dataset, "caching-probe")
     probe_scored.clear()
 
-    _run_probe(runner, tiny_dataset, "--cache", "refresh")
+    _run_probe(runner, tiny_dataset, "caching-probe", "--cache", "refresh")
 
     assert len(probe_scored) == 4
 
 
 def test_cli_cache_off_neither_reads_nor_writes_the_cache(runner, tiny_dataset, clean_registry, probe_scored):
-    _run_probe(runner, tiny_dataset, "--cache", "off")
-    _run_probe(runner, tiny_dataset, "--cache", "off")
+    _run_probe(runner, tiny_dataset, "caching-probe", "--cache", "off")
+    _run_probe(runner, tiny_dataset, "caching-probe", "--cache", "off")
 
     assert len(probe_scored) == 8
     assert not resolve_score_cache_path().exists()
@@ -1061,10 +1068,43 @@ def test_cli_names_a_score_cache_it_cannot_open_and_how_to_avoid_it(
     not_a_directory.write_text("")
     monkeypatch.setenv(SCORE_CACHE_PATH_ENV_VAR, str(not_a_directory / "scores.sqlite3"))
 
-    result = _invoke_probe(runner, tiny_dataset)
+    result = _invoke_probe(runner, tiny_dataset, "caching-probe")
 
     assert result.exit_code == 1
     assert str(not_a_directory / "scores.sqlite3") in result.stderr
     assert SCORE_CACHE_PATH_ENV_VAR in result.stderr
     assert "--cache off" in result.stderr
     assert probe_scored == []
+
+
+class _UnavailableWhenScoringProbe(TextDetector):
+    """A detector that passes the up-front availability check, then finds it cannot run when it scores."""
+
+    def __init__(self) -> None:
+        super().__init__("unavailable-probe", normalized_scores=False, ood_margin=0.0, seed=0)
+
+    def predict(self, question: str, answers: list[str]) -> ModelOutput:
+        raise ModelUnavailableError("the scoring service went away")
+
+
+@pytest.fixture
+def unavailable_probe():
+    """Register :class:`_UnavailableWhenScoringProbe` for the test."""
+    register_model("unavailable-probe", lambda ood_margin, seed: _UnavailableWhenScoringProbe(), is_default=False)
+    try:
+        yield
+    finally:
+        MODEL_REGISTRY.pop("unavailable-probe", None)
+
+
+def test_cli_reports_a_model_that_finds_it_cannot_run_only_when_scoring(
+    runner, tiny_dataset, clean_registry, unavailable_probe, caplog
+):
+    caplog.set_level(logging.INFO)
+
+    result = _invoke_probe(runner, tiny_dataset, "unavailable-probe")
+
+    assert result.exit_code == 1
+    assert "Model 'unavailable-probe' cannot run: the scoring service went away" in result.stderr
+    # The up-front check reports the same message, so this shows it came from scoring.
+    assert any("Evaluating model=unavailable-probe" in record.getMessage() for record in caplog.records)
