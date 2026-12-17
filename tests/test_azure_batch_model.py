@@ -758,11 +758,15 @@ def test_submit_uploads_nothing_when_every_input_is_there(monkeypatch, caplog):
     assert f"All 3 input file(s) were already uploaded to {submitted.folder}" in caplog.text
 
 
-def test_submit_accepts_a_file_a_concurrent_run_uploaded_first(monkeypatch):
+def test_submit_accepts_a_file_a_concurrent_run_uploaded_first(monkeypatch, caplog):
     # Another run uploads the assignment after this one lists the folder, so this
     # run's own upload of it is refused. Both runs upload the same content, so
     # whichever lands first will do.
+    caplog.set_level(logging.INFO)
     submitted = _submit(monkeypatch, _config(), refused_paths={"assignment.json"})
+
+    # Only what this run wrote itself is counted as uploaded.
+    assert f"Uploaded 2 of 3 input file(s) to {submitted.folder}" in caplog.text
 
     assignment = f"{submitted.folder}/assignment.json"
     assert submitted.refused == [assignment]

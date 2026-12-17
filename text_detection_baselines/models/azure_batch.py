@@ -320,6 +320,7 @@ class AzureMLBatchClient:
         existing = {blob.name for blob in container.list_blobs(name_starts_with=f"{inputs_prefix}/")}
         missing = [path for path in files if f"{inputs_prefix}/{path}" not in existing]
 
+        uploaded = 0
         for path in missing:
             try:
                 container.upload_blob(name=f"{inputs_prefix}/{path}", data=files[path], overwrite=False)
@@ -330,11 +331,13 @@ class AzureMLBatchClient:
                 # leave the input unwritten.
                 if exc.error_code != "BlobAlreadyExists":
                     raise
+            else:
+                uploaded += 1
 
-        if missing:
+        if uploaded:
             LOGGER.info(
                 "Uploaded %d of %d input file(s) to %s; they stay there after the job",
-                len(missing),
+                uploaded,
                 len(files),
                 inputs_prefix,
             )
