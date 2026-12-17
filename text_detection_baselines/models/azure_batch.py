@@ -319,9 +319,13 @@ class AzureMLBatchClient:
         for path in missing:
             try:
                 container.upload_blob(name=f"{inputs_prefix}/{path}", data=files[path], overwrite=False)
-            except ResourceExistsError:
-                # Uploaded by a concurrent run since the listing, with the same content.
-                pass
+            except ResourceExistsError as exc:
+                # Only this code means a concurrent run uploaded the blob since the
+                # listing, with the same content. The SDK raises the same exception
+                # for other conflicts, such as the container being deleted, which
+                # leave the input unwritten.
+                if exc.error_code != "BlobAlreadyExists":
+                    raise
 
         if missing:
             LOGGER.info("Uploaded %d of %d input file(s) to %s", len(missing), len(files), inputs_prefix)

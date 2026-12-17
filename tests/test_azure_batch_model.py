@@ -550,9 +550,10 @@ def _stub_azure_core_exceptions(monkeypatch):
     module = ModuleType("azure.core.exceptions")
 
     class HttpResponseError(Exception):
-        def __init__(self, message="", status_code=None):
+        def __init__(self, message="", status_code=None, error_code=None):
             super().__init__(message)
             self.status_code = status_code
+            self.error_code = error_code
 
     module.ServiceRequestError = type("ServiceRequestError", (Exception,), {})
     module.ServiceResponseError = type("ServiceResponseError", (Exception,), {})
@@ -567,17 +568,31 @@ _ANSWERS = {"000000.txt": "first answer", "000001.txt": "second answer"}
 _INPUTS_FOLDER = r"text-detection-baselines/inputs/[0-9a-f]{64}"
 
 
-def _submit(monkeypatch, config, *, question=_QUESTION, word_count=300, answers=_ANSWERS, existing=(), conflicts=()):
+def _submit(
+    monkeypatch,
+    config,
+    *,
+    question=_QUESTION,
+    word_count=300,
+    answers=_ANSWERS,
+    existing=(),
+    refused_paths=(),
+    refusal=("ResourceExistsError", 409, "BlobAlreadyExists"),
+    ml_client=None,
+):
     """Run :meth:`AzureMLBatchClient.submit` against stub SDK handles.
 
-    *existing* and *conflicts* are paths relative to the folder the inputs are
-    uploaded to, such as ``assignment.json``, so a test can name them without
-    knowing the content hash in the folder's name.
+    *existing* and *refused_paths* are paths relative to the folder the inputs
+    are uploaded to, such as ``assignment.json``, so a test can name them
+    without knowing the content hash in the folder's name.
 
     Args:
         existing:  Files the folder already holds when it is listed.
-        conflicts: Files some other writer uploads after the listing but before
-            this upload, which is therefore refused as already existing.
+        refused_paths: Files whose upload is refused. By default the refusal is
+            the one for a blob some other writer uploaded after the listing.
+        refusal: The exception name, HTTP status and storage error code of
+            those refusals.
+        ml_client: The Azure ML handle, for a test that inspects it itself.
 
     Returns:
         A namespace of the job name, the uploads attempted as blob name to bytes,
@@ -593,11 +608,12 @@ def _submit(monkeypatch, config, *, question=_QUESTION, word_count=300, answers=
     exceptions = _stub_azure_core_exceptions(monkeypatch)
 
     refused = []
+    error_name, status_code, error_code = refusal
 
     def upload_blob(*, name, data, overwrite):
-        if any(name.endswith(f"/{path}") for path in conflicts):
+        if any(name.endswith(f"/{path}") for path in refused_paths):
             refused.append(name)
-            raise exceptions.ResourceExistsError("The specified blob already exists.", status_code=409)
+            raise getattr(exceptions, error_name)(error_code, status_code=status_code, error_code=error_code)
 
     container = MagicMock()
     # Listed under the folder's own prefix, which ends in a slash.
@@ -607,7 +623,7 @@ def _submit(monkeypatch, config, *, question=_QUESTION, word_count=300, answers=
     container.upload_blob.side_effect = upload_blob
     blob_service = MagicMock()
     blob_service.get_container_client.return_value = container
-    ml_client = MagicMock()
+    ml_client = ml_client or MagicMock()
     ml_client.batch_endpoints.invoke.return_value = SimpleNamespace(name="job-1")
 
     client = AzureMLBatchClient(config)
@@ -731,7 +747,7 @@ def test_submit_accepts_a_file_a_concurrent_run_uploaded_first(monkeypatch):
     # Another run uploads the assignment after this one lists the folder, so this
     # run's own upload of it is refused. Both runs upload the same content, so
     # whichever lands first will do.
-    submitted = _submit(monkeypatch, _config(), conflicts={"assignment.json"})
+    submitted = _submit(monkeypatch, _config(), refused_paths={"assignment.json"})
 
     assignment = f"{submitted.folder}/assignment.json"
     assert submitted.refused == [assignment]
@@ -743,6 +759,30 @@ def test_submit_accepts_a_file_a_concurrent_run_uploaded_first(monkeypatch):
         f"{submitted.folder}/submissions/000001.txt",
     ]
     assert submitted.invocation["inputs"]["assignment_json_file"].path.endswith(assignment)
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        # The SDK raises ResourceExistsError for these conflicts too.
+        ("ResourceExistsError", 409, "ContainerBeingDeleted"),
+        ("ResourceExistsError", 409, "ResourceTypeMismatch"),
+        ("ResourceExistsError", 409, "ResourceAlreadyExists"),
+        # As when the VPN route to the private endpoint drops.
+        ("HttpResponseError", 403, "AuthorizationFailure"),
+    ],
+)
+def test_submit_raises_on_any_other_upload_failure(monkeypatch, refusal):
+    # None of these leave the blob written, so a job sent anyway would fail
+    # later for want of its input.
+    ml_client = MagicMock()
+    error_name, _, error_code = refusal
+
+    with pytest.raises(Exception, match=error_code) as raised:
+        _submit(monkeypatch, _config(), refused_paths={"assignment.json"}, refusal=refusal, ml_client=ml_client)
+
+    assert type(raised.value) is getattr(sys.modules["azure.core.exceptions"], error_name)
+    ml_client.batch_endpoints.invoke.assert_not_called()
 
 
 @pytest.mark.parametrize(
