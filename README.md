@@ -144,8 +144,13 @@ Nothing in this package deletes the uploads, so the dataset text stays in blob
 storage until something else removes it. Set a
 [lifecycle management rule](https://learn.microsoft.com/en-us/azure/storage/blobs/lifecycle-management-overview)
 on the container that deletes blobs under `<TDB_AZURE_BATCH_BLOB_PREFIX>/inputs/`
-some days after they are created. Deleting them between runs is safe, because the
-next run uploads them again, but a job whose inputs are deleted while it runs fails.
+some time after they are created. Such a rule deletes a folder on a fixed date,
+however often it is reused in the meantime, so make the period longer than you expect
+to keep rerunning the same data. Deleting a folder between runs is safe, as the next
+run uploads it again, but a job whose inputs are deleted while it runs fails and has
+to be run again. A rule on last access time would not avoid this: a rerun that reuses
+earlier results need not read the uploads, so their last access time does not show
+that they are still in use.
 
 The downloaded reports are discarded once their verdicts are read. To keep them for
 debugging, set `TDB_AZURE_BATCH_REPORTS_DIR`: each job's reports are then saved in a
