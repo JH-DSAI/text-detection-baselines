@@ -1,4 +1,37 @@
-# Instructions for agents
+# AI Agent Instructions
+
+These are the operational guidelines for any AI agent (e.g., Claude, Gemini, GPT) assisting with this repository.
+
+## Core Directives
+
+1. **Be Compact**: Deliver concise, direct code and responses. Avoid verbosity, redundant explanations, and overly conversational filler.
+2. **Be Transparent**: Provide clear, self-explanatory code, and articulate reasoning for architectural decisions.
+3. **Be Model Agnostic**: Keep what you write into the repository (docs, scripts, instructions) usable by any agent or person. Do not make it depend on the tools or quirks of a single LLM.
+
+## Project Context
+
+- **Project**: Text Detection Baselines
+- **Description**: Command-line tool and library for running machine text detection benchmarks (prioritizing support for our model hosted in Azure)
+- **Tech Stack**: Python 3.11+, PyTorch, NumPy, scikit-learn
+- **Environment**: Run everything through `pixi`, e.g. `pixi run main`, `pixi run -e dev test`, `pixi run -e dev lint`. Installing the package with pip or uv is not yet supported.
+
+## Reviewing and Posting
+
+Begin anything you post to GitHub (PR reviews, PR and issue comments, PR descriptions) with this line:
+
+```text
+This text was generated using <model> by <provider> on behalf of <user>.
+```
+
+`<model>` is the model doing the work, `<provider>` is the company providing it, and `<user>` is the
+requester's name from `git config user.name` (ask if it is unset). For example:
+
+```text
+This text was generated using Sonnet 5.5 by Anthropic on behalf of Ryan Hausen.
+```
+
+In a PR review, put the line once, at the top of the review summary, and post findings as inline
+comments on the lines they concern.
 
 ## Testing the CLI
 

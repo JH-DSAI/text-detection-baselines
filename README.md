@@ -128,10 +128,37 @@ it does not. Dropped connections while polling are retried until the job's timeo
 (`TDB_AZURE_BATCH_TIMEOUT_SECONDS`, a few hours by default). A job that
 times out, is interrupted with Ctrl-C, or can no longer be polled is cancelled rather
 than left running; its name is logged in case the cancellation itself fails.
-Either way, the answers uploaded for a job are deleted from blob storage once it is
-over. A process killed before it can clean up leaves them under
-`TDB_AZURE_BATCH_BLOB_PREFIX`, so a lifecycle rule on the container that deletes
-blobs under that prefix after a few days is a sensible backstop.
+
+A job's question and answers are uploaded to a folder named for a hash of their
+content, under `TDB_AZURE_BATCH_BLOB_PREFIX`, and kept there after the job. A later
+job sent the same question and the same answers (in the same order, and split into
+jobs the same way by `TDB_AZURE_BATCH_MAX_BATCH_SIZE`) finds them already uploaded,
+and the endpoint reads the very same files. That lets Azure ML reuse the output of
+pipeline steps it has already run on them, instead of running those steps again,
+as long as nothing else they depend on has changed. A rerun can therefore replay
+earlier results rather than produce new ones, so repeated runs are not independent
+samples. To have a run start afresh instead, for instance to replace a result that
+came out wrong, set `TDB_AZURE_BATCH_REUSE_KEY` to a value not used before. Its
+inputs then go to folders of their own, shared only with runs that use that value
+too. Concurrent runs can share the uploads, since a file is only ever written
+once, and its path fixes its content.
+
+Nothing in this package deletes the uploads, so the dataset text stays in blob
+storage until something else removes it. Set a
+[lifecycle management rule](https://learn.microsoft.com/en-us/azure/storage/blobs/lifecycle-management-overview)
+on the container that deletes blobs under `<TDB_AZURE_BATCH_BLOB_PREFIX>/inputs/`
+some time after they are created. Such a rule deletes a folder on a fixed date,
+however often it is reused in the meantime, so make the period longer than you expect
+to keep rerunning the same data. Deleting a folder between runs is safe, as the next
+run uploads it again, but a job whose inputs are deleted while it runs fails and has
+to be run again. A rule on last access time would not avoid this: a rerun that reuses
+earlier results need not read the uploads, so their last access time does not show
+that they are still in use.
+
+To remove a dataset's text once a run is over, for instance because its license
+forbids keeping it, give that run a `TDB_AZURE_BATCH_BLOB_PREFIX` of its own and
+delete everything under that prefix afterwards. No other run reads from it, so
+nothing else is affected.
 
 The downloaded reports are discarded once their verdicts are read. To keep them for
 debugging, set `TDB_AZURE_BATCH_REPORTS_DIR`: each job's reports are then saved in a
