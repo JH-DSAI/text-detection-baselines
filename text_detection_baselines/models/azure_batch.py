@@ -328,9 +328,18 @@ class AzureMLBatchClient:
                     raise
 
         if missing:
-            LOGGER.info("Uploaded %d of %d input file(s) to %s", len(missing), len(files), inputs_prefix)
+            LOGGER.info(
+                "Uploaded %d of %d input file(s) to %s; they stay there after the job",
+                len(missing),
+                len(files),
+                inputs_prefix,
+            )
         else:
-            LOGGER.info("All %d input file(s) were already uploaded to %s", len(files), inputs_prefix)
+            LOGGER.info(
+                "All %d input file(s) were already uploaded to %s; they stay there after the job",
+                len(files),
+                inputs_prefix,
+            )
 
     def job_status(self, job_name: str) -> str:
         """Return the raw Azure ML job status string."""

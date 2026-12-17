@@ -152,6 +152,11 @@ to be run again. A rule on last access time would not avoid this: a rerun that r
 earlier results need not read the uploads, so their last access time does not show
 that they are still in use.
 
+To remove a dataset's text once a run is over, for instance because its license
+forbids keeping it, give that run a `TDB_AZURE_BATCH_BLOB_PREFIX` of its own and
+delete everything under that prefix afterwards. No other run reads from it, so
+nothing else is affected.
+
 The downloaded reports are discarded once their verdicts are read. To keep them for
 debugging, set `TDB_AZURE_BATCH_REPORTS_DIR`: each job's reports are then saved in a
 folder named for the job under it, and the path is logged. Each report is named for
