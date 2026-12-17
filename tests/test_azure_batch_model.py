@@ -724,6 +724,21 @@ def test_submit_sends_different_inputs_to_a_different_folder(monkeypatch, change
     assert _submit(monkeypatch, _config(), **change).folder != _submit(monkeypatch, _config()).folder
 
 
+def test_submit_sends_the_same_inputs_to_another_folder_under_another_reuse_key(monkeypatch):
+    # So a run can have every step run afresh, while runs keeping the old key
+    # still reuse what they ran before.
+    default = _submit(monkeypatch, _config())
+    keyed = _submit(monkeypatch, _config(reuse_key="rerun-1"))
+
+    assert re.fullmatch(_INPUTS_FOLDER, keyed.folder)
+    assert keyed.folder != default.folder
+    assert _submit(monkeypatch, _config(reuse_key="rerun-1")).folder == keyed.folder
+    # The key names the folder only; the endpoint is sent the same files.
+    assert {name.removeprefix(keyed.folder): data for name, data in keyed.uploads.items()} == {
+        name.removeprefix(default.folder): data for name, data in default.uploads.items()
+    }
+
+
 def test_submit_uploads_only_what_is_not_there_yet_and_never_overwrites(monkeypatch):
     # As a run interrupted partway through uploading would have left it.
     submitted = _submit(monkeypatch, _config(), existing=["submissions/000000.txt", "assignment.json"])

@@ -137,7 +137,10 @@ and the endpoint reads the very same files. That lets Azure ML reuse the output 
 pipeline steps it has already run on them, instead of running those steps again,
 as long as nothing else they depend on has changed. A rerun can therefore replay
 earlier results rather than produce new ones, so repeated runs are not independent
-samples. Concurrent runs can share the uploads, since a file is only ever written
+samples. To have a run start afresh instead, for instance to replace a result that
+came out wrong, set `TDB_AZURE_BATCH_REUSE_KEY` to a value not used before. Its
+inputs then go to folders of their own, shared only with runs that use that value
+too. Concurrent runs can share the uploads, since a file is only ever written
 once, and its path fixes its content.
 
 Nothing in this package deletes the uploads, so the dataset text stays in blob

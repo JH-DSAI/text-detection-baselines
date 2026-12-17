@@ -134,6 +134,10 @@ class AzureBatchConfig(BaseSettings):
     # application's ``class-<id>/assignment-<id>`` tree. Each job's inputs go in
     # ``inputs/<content hash>/`` under it, and are kept there for reuse.
     blob_prefix: str = "text-detection-baselines"
+    # Hashed into each inputs folder's name with the content. A value not used
+    # before sends the same inputs to new folders, so Azure ML runs every step
+    # afresh rather than reusing results from runs under another value.
+    reuse_key: str = ""
     # How often a submitted job is polled, and how long to wait for it before
     # cancelling it.
     poll_interval_seconds: PositiveFloat = 30.0
@@ -276,14 +280,14 @@ class AzureMLBatchClient:
     def submit(self, *, question: str, word_count: int, answers: dict[str, str]) -> str:
         """Upload the assignment and its answers, unless already uploaded, then invoke the endpoint.
 
-        They go in a folder named for a hash of everything in it, so the same
-        inputs always land at the same paths, and a path never holds anything
-        else. That is also what lets concurrent runs share a folder.
+        They go in a folder named for a hash of everything in it and the reuse
+        key, so the same inputs always land at the same paths, and a path never
+        holds anything else. That is also what lets concurrent runs share a folder.
         """
         from azure.ai.ml import Input
 
         files = _job_input_files(question=question, word_count=word_count, answers=answers)
-        inputs_prefix = f"{self.config.blob_prefix}/inputs/{_content_digest(files)}"
+        inputs_prefix = f"{self.config.blob_prefix}/inputs/{_content_digest(files, self.config.reuse_key)}"
         self._upload_missing(inputs_prefix, files)
 
         job = self._ml().batch_endpoints.invoke(
@@ -419,15 +423,16 @@ def _job_input_files(*, question: str, word_count: int, answers: dict[str, str])
     return files
 
 
-def _content_digest(files: dict[str, bytes]) -> str:
-    """Hash every file's path and content, in no particular order, into one hex digest.
+def _content_digest(files: dict[str, bytes], reuse_key: str) -> str:
+    """Hash every file's path and content, in no particular order, and *reuse_key* into one hex digest.
 
     Taken over the exact bytes uploaded, rather than the question and answers
     they are made from, so a change to how they are laid out can never leave
     a new job reading files an older version of this package wrote.
     """
     manifest = {path: hashlib.sha256(data).hexdigest() for path, data in files.items()}
-    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode("utf-8")).hexdigest()
+    payload = {"files": manifest, "reuse_key": reuse_key}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def parse_analysis_reports(output_dir: Path) -> dict[str, dict[str, Any]]:
