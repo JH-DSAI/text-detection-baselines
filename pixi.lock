@@ -24785,7 +24785,7 @@ packages:
 - pypi: ./
   name: text-detection-baselines
   requires_dist:
-  - azure-ai-ml>=1.20,<1.35 ; extra == 'azure'
+  - azure-ai-ml>=1.20,<1.36 ; extra == 'azure'
   - azure-identity>=1.17 ; extra == 'azure'
   - azure-storage-blob>=12.20 ; extra == 'azure'
   - bandit>=1.7 ; extra == 'dev'
