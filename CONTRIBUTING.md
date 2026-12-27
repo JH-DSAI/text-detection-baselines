@@ -29,7 +29,6 @@ You now have your own copy (fork) of the repository where you can make changes i
 
 1. **Fork and Clone the Repository**:
    - Follow the instructions in the [How to Fork the Repository](#how-to-fork-the-repository) section.
-   ```
 
 2. **Add the Main Repository as Upstream**: To keep your fork in sync with the latest updates from the main repo, add it as a second remote named `upstream`:
    ```bash
@@ -46,7 +45,7 @@ You now have your own copy (fork) of the repository where you can make changes i
 ## Making Changes
 
 - **Coding Standards**: Follow PEP 8 for Python code (or your organization's standards). Use `pixi run -e dev check-style` to ensure code formatting aligns with the repository's requirements.
-- **Testing**: Ensure your changes pass all tests. Include relevant tests for any new features you add.
+- **Testing**: Install Pixi as described in the [quickstart](README.md#quickstart-pixi), then run `pixi run -e dev test` from the repository root. To run both lint and tests locally, use `pixi run -e dev ci`. Include relevant tests for any new features you add.
 - **Documentation**: Update the documentation for any significant code changes. This includes comments, docstrings, and relevant updates to the `README.md`.
 
 ## Keeping Your Fork Updated
